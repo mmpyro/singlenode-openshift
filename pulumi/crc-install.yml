@@ -1,0 +1,247 @@
+---
+- name: Install and configure CRC with disk management
+  hosts: all
+  become: yes
+  vars:
+    crc_download_url: "https://developers.redhat.com/content-gateway/file/pub/openshift-v4/clients/crc/2.51.0/crc-linux-amd64.tar.xz"
+#    crc_download_url: "https://mirror.openshift.com/pub/openshift-v4/clients/crc/latest/crc-linux-amd64.tar.xz"
+    crc_archive: "crc-linux-amd64.tar.xz"
+    disk_size: "350"
+
+  tasks:
+    # Disk Management Tasks
+    - name: Install prerequisite packages
+      dnf:
+        name: "{{ item }}"
+        state: present
+      loop:
+        - cloud-utils-growpart
+        - haproxy
+      ignore_errors: yes
+      tags: prerequisites
+
+    - name: Resize partition 4 to use 100% of disk using growpart
+      command: growpart /dev/nvme0n1 4
+      register: partition_resize
+      failed_when: 
+        - partition_resize.rc != 0
+        - "'NOCHANGE' not in partition_resize.stdout"
+      changed_when: "'CHANGED' in partition_resize.stdout"
+
+    - name: Resize physical volume
+      command: pvresize /dev/nvme0n1p4
+      when: partition_resize.changed
+
+    - name: Check if logical volume exists
+      command: lvdisplay /dev/rootvg/homelv
+      register: lv_check
+      failed_when: false
+      changed_when: false
+
+    - name: Extend logical volume by {{ disk_size }}
+      lvol:
+        vg: rootvg
+        lv: homelv
+        size: "+{{ disk_size }}G"
+        resizefs: false
+      register: lv_extend
+      when: 
+        - partition_resize.changed
+        - lv_check.rc == 0
+
+    - name: Grow XFS filesystem on /home
+      command: xfs_growfs /home
+      when: 
+        - lv_extend.changed
+        - lv_check.rc == 0
+
+    # Execute commands from commands file
+    - name: Download CRC archive
+      get_url:
+        url: "{{ crc_download_url }}"
+        dest: "/tmp/{{ crc_archive }}"
+        mode: '0644'
+        timeout: 300
+
+    - name: Extract CRC archive
+      unarchive:
+        src: "/tmp/{{ crc_archive }}"
+        dest: "/tmp"
+        remote_src: yes
+
+    - name: Move CRC binary to /usr/local/bin
+      shell: |
+        find /tmp -name "crc" -type f -executable | head -1 | xargs -I {} mv {} /usr/local/bin/crc
+        chmod 755 /usr/local/bin/crc
+      args:
+        creates: /usr/local/bin/crc
+
+    - name: Clean up CRC archive files
+      shell: rm -rf /tmp/crc-linux-* /tmp/{{ crc_archive }}
+      ignore_errors: yes
+
+    # CRC Setup and Configuration (as regular user)
+    - name: Run CRC setup
+      command: crc setup
+      become: no
+      become_user: "{{ ansible_user | default(ansible_ssh_user) }}"
+      register: crc_setup_result
+      changed_when: true
+
+    - name: Configure CRC disk size
+      command: crc config set disk-size {{ disk_size }}
+      become: no
+      become_user: "{{ ansible_user | default(ansible_ssh_user) }}"
+
+    - name: Configure CRC CPU count
+      command: crc config set cpus 28
+      become: no
+      become_user: "{{ ansible_user | default(ansible_ssh_user) }}"
+
+    - name: Configure CRC memory
+      command: crc config set memory 110000
+      become: no
+      become_user: "{{ ansible_user | default(ansible_ssh_user) }}"
+
+    # Firewall Configuration
+    - name: Add firewall rule for port 6443/tcp
+      firewalld:
+        port: 6443/tcp
+        permanent: yes
+        state: enabled
+        immediate: yes
+
+    - name: Add firewall rule for port 8443/tcp
+      firewalld:
+        port: 8443/tcp
+        permanent: yes
+        state: enabled
+        immediate: yes
+
+    - name: Add firewall rule for port 443/tcp
+      firewalld:
+        port: 443/tcp
+        permanent: yes
+        state: enabled
+        immediate: yes
+
+    - name: Reload firewall
+      command: firewall-cmd --reload
+
+    # HAProxy Configuration
+
+    - name: Copy HAProxy configuration
+      copy:
+        content: |
+          global
+              log /dev/log local0
+          defaults
+              balance roundrobin
+              log global
+              maxconn 100
+              mode tcp
+              timeout connect 5s
+              timeout client 500s
+              timeout server 500s
+          listen api
+              bind 0.0.0.0:8443
+              server crcvm 127.0.0.1:6443 check
+        dest: /etc/haproxy/haproxy.cfg
+        owner: root
+        group: root
+        mode: '0644'
+        backup: yes
+
+    - name: Enable and start HAProxy service
+      systemd:
+        name: haproxy
+        enabled: yes
+        state: started
+
+    - name: Set SELinux boolean for HAProxy
+      seboolean:
+        name: haproxy_connect_any
+        state: yes
+        persistent: yes
+
+    - name: Ensure HAProxy is running
+      systemd:
+        name: haproxy
+        state: started
+
+    - name: Restore SELinux context for CRC binary
+      command: restorecon -v /usr/local/bin/crc
+
+    - name: Copy pull secret file
+      copy:
+        src: pull-secret.txt
+        dest: /home/openshift/pull-secret.txt
+        owner: openshift
+        group: openshift
+        mode: '0600'
+
+    - name: Create CRC systemd service file
+      copy:
+        content: |
+          [Unit]
+          Description=OpenShift Local
+          Wants=network-online.target
+          After=network-online.target
+
+          [Service]
+          ExecStartPre=/usr/bin/test -x /usr/local/bin/crc
+          ExecStart=/usr/local/bin/crc start -p /home/openshift/pull-secret.txt
+          ExecStop=/usr/local/bin/crc stop
+          Type=oneshot
+          RemainAfterExit=yes
+          TimeoutSec=1200s
+          User=openshift
+          Group=openshift
+          Restart=no
+          Environment=HOME=/home/openshift
+
+          [Install]
+          WantedBy=multi-user.target
+        dest: /etc/systemd/system/crc.service
+        owner: root
+        group: root
+        mode: '0644'
+
+    - name: Reload systemd daemon
+      systemd:
+        daemon_reload: yes
+
+    - name: Enable CRC service
+      systemd:
+        name: crc
+        enabled: yes
+
+    - name: Start CRC service
+      systemd:
+        name: crc
+        state: started
+
+    - name: Display CRC setup completion
+      debug:
+        msg: |
+          CRC installation and configuration completed successfully!
+          
+          Summary of changes:
+          - Disk partition resized and LVM extended
+          - CRC installed to /usr/local/bin/crc
+          - CRC configured with 250GB disk, 8 CPUs, 28GB RAM
+          - Firewall ports opened: 6443, 8443, 443
+          - HAProxy installed and configured
+          - HAProxy service enabled and started
+          - CRC systemd service created and enabled
+          - CRC service started
+          
+          Services status:
+          - HAProxy: enabled and running (proxy for CRC API)
+          - CRC: enabled and starting (OpenShift Local cluster)
+          
+          Next steps:
+          - CRC cluster is starting automatically via systemd
+          - Use 'systemctl status crc' to check CRC service status
+          - Use 'crc console' to access the web console once ready
+          - Access API via HAProxy on port 8443

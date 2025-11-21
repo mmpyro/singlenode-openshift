@@ -1,0 +1,3 @@
+name: crc-azure
+runtime: python
+description: CRC Azure infrastructure in Pulumi Python

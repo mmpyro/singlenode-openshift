@@ -1,0 +1,11 @@
+config:
+  azure:subscriptionId: "<subscription id>"
+  # VM Configuration
+  crc-azure:vm: "sno-vm"
+  crc-azure:rg_name: ""
+  crc-azure:rg_location: "East US"
+  crc-azure:username: "openshift"
+  crc-azure:vm_subnet_address: "10.0.0.0/18"
+  crc-azure:my_ip_address: ""
+  crc-azure:vm_size: "Standard_D32ds_v6"
+  crc-azure:vm_disk_size: 500
